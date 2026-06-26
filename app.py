@@ -33,9 +33,10 @@ CONSUMER_SECRET = os.environ.get("CONSUMER_SECRET")
 ACCESS_TOKEN = os.environ.get("ACCESS_TOKEN")
 ACCESS_TOKEN_SECRET = os.environ.get("ACCESS_TOKEN_SECRET")
 
-# Kimi API credentials (US/international endpoint)
-KIMI_API_KEY = os.environ.get("KIMI_API_KEY")
-KIMI_BASE_URL = "https://api.moonshot.ai/v1"
+# OpenAI API configuration
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
+OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-5.5")
+OPENAI_SEARCH_CONTEXT_SIZE = os.environ.get("OPENAI_SEARCH_CONTEXT_SIZE", "medium")
 
 # Production safeguards
 MAX_FOLLOW_UPS_PER_RUN = 5  # Prevent spam if batch sanctions drop
@@ -107,88 +108,121 @@ def send_tweet(message, in_reply_to_id=None):
     json_response = response.json()
     return json_response['data']['id']
 
-def get_sanctions_context_with_kimi(name, source):
+def get_openai_client():
+    if not OPENAI_API_KEY:
+        raise RuntimeError("OPENAI_API_KEY is not set")
+    return OpenAI(api_key=OPENAI_API_KEY)
+
+def extract_openai_text(response):
+    output_text = getattr(response, "output_text", None)
+    if output_text:
+        return output_text.strip()
+
+    text_parts = []
+    for output in getattr(response, "output", []) or []:
+        for content in getattr(output, "content", []) or []:
+            text = getattr(content, "text", None)
+            if text:
+                text_parts.append(text)
+    return " ".join(text_parts).strip()
+
+def append_source_url(tweet, source_url):
+    if not source_url or source_url in tweet:
+        return tweet
+    return f"{tweet} Source: {source_url}"
+
+def parse_context_payload(raw_text):
+    raw_text = raw_text.strip()
+    if raw_text.startswith("```"):
+        lines = raw_text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].startswith("```"):
+            lines = lines[:-1]
+        raw_text = "\n".join(lines).strip()
+
+    start = raw_text.find("{")
+    end = raw_text.rfind("}")
+    if start != -1 and end != -1 and start < end:
+        raw_text = raw_text[start:end + 1]
+
+    payload = json.loads(raw_text)
+    importance = str(payload.get("importance", "")).strip().lower()
+    tweet = str(payload.get("tweet", "")).strip()
+    if not tweet:
+        return None
+    if importance in {"unimportant", "trivial", "skip", "no_context", "insufficient"}:
+        return None
+
+    source_url = str(payload.get("source_url", "")).strip()
+    tweet = append_source_url(tweet, source_url)
+    return tweet
+
+def get_sanctions_context_with_openai(name, source):
     """
-    Uses Kimi API with web search to get structured context about a sanctioned party.
-    Kimi researches the entity using authoritative sources and provides structured context.
-    Returns None only if Kimi cannot find any verified information.
+    Uses OpenAI web search to decide whether an added sanctions party needs context.
+    Returns a drafted follow-up tweet for important parties, otherwise None.
     """
     try:
-        client = OpenAI(
-            api_key=KIMI_API_KEY,
-            base_url=KIMI_BASE_URL
-        )
+        client = get_openai_client()
         
-        messages = [
+        input_messages = [
             {
                 "role": "system",
-                "content": """You are a sanctions research specialist. Use web search to find official information from OFAC, Treasury.gov, BIS, and government sources.
+                "content": """You are a sanctions research editor for @OFAC_Tracker.
+Use web search and official sources to decide whether a newly added sanctions party is important enough to deserve a context reply.
 
-CRITICAL RULES:
-1. Output ONLY the final answer. Never output search queries, thinking process, or phrases like "I'll search" or "Let me find"
-2. If you cannot find verified information, output exactly: NO_INFO
-3. Start with the entity name, then structure like this example:
-"Arctic LNG 2: Russian LNG project operator. Based in St. Petersburg. Sanctioned under Russia-related authorities. Involved in Arctic LNG 2 project circumventing sanctions. Designated November 2024."
-4. Include: Entity name, type, location, sanctions program, reason for sanctions, designation date
-5. Maximum 240 characters. No markdown, no bullet points, no thinking aloud."""
+Include context by default whenever official-source context can explain who the party is, where it is based, what network/program it is tied to, or why the designation matters.
+Classify as unimportant only when the party is truly low-value for readers: no meaningful public context beyond the listing, a minor alias/duplicate, or an obscure party where official sources do not explain significance.
+
+Return JSON only with keys:
+importance: "include" or "unimportant"
+reason: one short internal reason for the classification
+tweet: if context exists, factual follow-up text; use up to 560 characters when the context needs more than one tweet, otherwise keep it concise
+source_url: one official source URL used for the tweet, or empty string
+
+The tweet must start with the party name, avoid hype, avoid markdown, and include why the party matters. Do not invent facts. If official information is insufficient or genuinely unimportant, classify as unimportant."""
             },
             {
                 "role": "user",
-                "content": f"Provide factual context for '{name}' on the {source} sanctions list. Search official sources and output only the structured summary starting with the entity name, or NO_INFO."
+                "content": f"Research '{name}' newly added on the {source} list, classify importance, and draft the context tweet if warranted."
             }
         ]
         
-        # Make the API call with web search tool
-        response = client.chat.completions.create(
-            model="kimi-k2.5",
-            messages=messages,
-            temperature=1,
+        response = client.responses.create(
+            model=OPENAI_MODEL,
+            input=input_messages,
             tools=[
                 {
-                    "type": "builtin_function",
-                    "function": {"name": "$web_search"}
+                    "type": "web_search",
+                    "search_context_size": OPENAI_SEARCH_CONTEXT_SIZE,
+                    "filters": {
+                        "allowed_domains": [
+                            "treasury.gov",
+                            "home.treasury.gov",
+                            "ofac.treasury.gov",
+                            "bis.doc.gov",
+                            "state.gov",
+                            "federalregister.gov",
+                            "trade.gov"
+                        ]
+                    }
                 }
-            ]
+            ],
+            tool_choice="required",
+            text={"format": {"type": "json_object"}}
         )
         
-        content = response.choices[0].message.content.strip()
-        
-        # Remove any thinking/search artifacts that might have slipped through
-        content = content.replace("I'll search", "").replace("Let me search", "")
-        content = content.replace("**Search queries:**", "").replace("Search queries:", "")
-        content = content.replace("I'll look up", "").replace("Let me find", "")
-        
-        # Check if Kimi found no information
-        if "NO_INFO" in content:
-            print(f"Kimi could not find verified information for '{name}', skipping follow-up")
+        content = parse_context_payload(extract_openai_text(response))
+        if not content:
+            print(f"OpenAI classified '{name}' as unimportant or found insufficient official context; skipping follow-up")
             return None
-        
-        # Clean up any remaining artifacts
-        lines = content.split('\n')
-        # Filter out lines that look like search queries or thinking
-        clean_lines = []
-        for line in lines:
-            line = line.strip()
-            if line and not line.startswith('"') and not line.startswith('1.') and not line.startswith('2.') and not line.startswith('3.'):
-                if 'site:' not in line and 'http' not in line:
-                    clean_lines.append(line)
-        
-        if clean_lines:
-            content = ' '.join(clean_lines)
-        else:
-            content = content.replace('\n', ' ')
-        
-        content = content.strip()
-        
-        # Ensure it's under 280 chars for Twitter (no "Context: " prefix now)
-        if len(content) > 280:
-            content = content[:277] + "..."
-            
+
         print(f"Generated context for '{name}': {content}")
         return content
         
     except Exception as e:
-        print(f"Error getting context from Kimi for '{name}': {e}")
+        print(f"Error getting context from OpenAI for '{name}': {e}")
         return None
 
 def format_changes(changes, action):
@@ -204,19 +238,39 @@ def format_changes(changes, action):
 def split_message(message, max_length=280):
     words = message.split()
     chunks = []
-    current_chunk = []
+    current_chunk = ""
 
     for word in words:
-        if len(" ".join(current_chunk + [word])) <= max_length:
-            current_chunk.append(word)
+        if len(word) > max_length:
+            if current_chunk:
+                chunks.append(current_chunk)
+                current_chunk = ""
+            if word.startswith(("http://", "https://")):
+                chunks.append(word)
+            else:
+                chunks.extend(word[i:i + max_length] for i in range(0, len(word), max_length))
+        elif not current_chunk:
+            current_chunk = word
+        elif len(f"{current_chunk} {word}") <= max_length:
+            current_chunk = f"{current_chunk} {word}"
         else:
-            chunks.append(" ".join(current_chunk))
-            current_chunk = [word]
+            chunks.append(current_chunk)
+            current_chunk = word
 
     if current_chunk:
-        chunks.append(" ".join(current_chunk))
+        chunks.append(current_chunk)
 
     return chunks
+
+def send_tweet_thread(message, in_reply_to_id):
+    previous_tweet_id = in_reply_to_id
+    sent_tweet_ids = []
+
+    for chunk in split_message(message):
+        previous_tweet_id = send_tweet(chunk, in_reply_to_id=previous_tweet_id)
+        sent_tweet_ids.append(previous_tweet_id)
+
+    return sent_tweet_ids
 
 def check_for_updates():
     print(f"Checking for updates at {datetime.now()}")
@@ -269,14 +323,14 @@ def check_for_updates():
                         skipped_count += 1
                         continue
                     
-                    # Get context from Kimi
-                    context = get_sanctions_context_with_kimi(name, source)
+                    # Get context from OpenAI for important additions
+                    context = get_sanctions_context_with_openai(name, source)
                     
                     if context:
-                        # Send follow-up tweet as reply to the main tweet
+                        # Send follow-up context as a reply thread when it exceeds one tweet
                         try:
-                            followup_id = send_tweet(context, in_reply_to_id=main_tweet_ids.get(name, previous_tweet_id))
-                            print(f"Sent follow-up tweet for {name}")
+                            followup_ids = send_tweet_thread(context, main_tweet_ids.get(name, previous_tweet_id))
+                            print(f"Sent {len(followup_ids)} follow-up tweet(s) for {name}")
                             follow_up_count += 1
                             
                             # Rate limit protection - sleep between tweets
