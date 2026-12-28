@@ -72,18 +72,21 @@ def compare_lists(previous, current):
     return added, removed
 
 
-def send_tweet(message, in_reply_to_id=None):
-    payload = {"text": message}
-    if in_reply_to_id:
-        payload["reply"] = {"in_reply_to_tweet_id": in_reply_to_id}
-    
-    oauth = OAuth1Session(
+def x_session():
+    return OAuth1Session(
         CONSUMER_KEY,
         client_secret=CONSUMER_SECRET,
         resource_owner_key=ACCESS_TOKEN,
         resource_owner_secret=ACCESS_TOKEN_SECRET,
     )
+
+
+def send_tweet(message, in_reply_to_id=None):
+    payload = {"text": message}
+    if in_reply_to_id:
+        payload["reply"] = {"in_reply_to_tweet_id": in_reply_to_id}
     
+    oauth = x_session()
     response = oauth.post(
         "https://api.x.com/2/tweets",
         json=payload, timeout=(10, 30), allow_redirects=False,
