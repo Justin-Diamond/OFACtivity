@@ -6,7 +6,8 @@ from requests_oauthlib import OAuth1Session
 from collections import defaultdict
 import redis
 from openai import OpenAI
-import ssl
+import argparse
+import logging
 import time
 
 # URL of the consolidated list
@@ -15,17 +16,9 @@ CONSOLIDATED_LIST_URL = "https://data.trade.gov/downloadable_consolidated_screen
 # Redis setup
 redis_url = os.getenv('REDIS_URL', 'redis://localhost:6379')
 
-# Create SSL context that doesn't verify certificates (for Heroku Redis)
-ssl_context = ssl.create_default_context()
-ssl_context.check_hostname = False
-ssl_context.verify_mode = ssl.CERT_NONE
-
-redis_client = redis.from_url(
-    redis_url,
-    ssl_cert_reqs=None,
-    ssl_ca_certs=None,
-    ssl_check_hostname=False
-)
+# Heroku Key-Value Store uses self-signed certificates.
+tls = dict(ssl_cert_reqs=None, ssl_check_hostname=False) if redis_url.startswith("rediss://") else {}
+redis_client = redis.from_url(redis_url, socket_timeout=15, socket_connect_timeout=10, **tls)
 
 # Twitter API credentials
 CONSUMER_KEY = os.environ.get("CONSUMER_KEY")
@@ -42,19 +35,15 @@ OPENAI_SEARCH_CONTEXT_SIZE = os.environ.get("OPENAI_SEARCH_CONTEXT_SIZE", "mediu
 MAX_FOLLOW_UPS_PER_RUN = 5  # Prevent spam if batch sanctions drop
 RATE_LIMIT_DELAY = 2  # Seconds between tweets to avoid rate limits
 
-def test_redis_connection():
-    try:
-        redis_client.ping()
-        print("Successfully connected to Redis!")
-    except Exception as e:
-        print(f"Redis connection error: {e}")
-
 def get_current_list():
-    response = requests.get(CONSOLIDATED_LIST_URL)
-    full_data = response.json()
-    # Extract only sources and names
-    simplified_data = [{'source': item['source'], 'name': item['name']} for item in full_data['results']]
-    return simplified_data
+    response = requests.get(CONSOLIDATED_LIST_URL, timeout=(10, 90))
+    response.raise_for_status()
+    data = response.json()
+    rows = data["results"]
+    if not rows or len(rows) != data["total"] or data.get("offset", 0):
+        raise ValueError("Empty or incomplete CSL response")
+    return [{"source": row["source"], "name": row["name"]} for row in rows]
+
 
 def load_previous_state():
     state = redis_client.get('previous_state')
@@ -66,21 +55,22 @@ def save_current_state(current_state):
     redis_client.set('previous_state', json.dumps(current_state))
 
 def compare_lists(previous, current):
-    previous_items = {item['name']: item['source'] for item in previous}
-    current_items = {item['name']: item['source'] for item in current}
-    
+    def entries(rows):
+        return dict.fromkeys((row["source"], row["name"].strip())
+                             for row in rows if row["name"].strip())
+
+    previous_items = entries(previous)
+    current_items = entries(current)
     added = defaultdict(list)
     removed = defaultdict(list)
-    
-    for name, source in current_items.items():
-        if name not in previous_items:
+    for source, name in current_items:
+        if (source, name) not in previous_items:
             added[source].append(name)
-    
-    for name, source in previous_items.items():
-        if name not in current_items:
+    for source, name in previous_items:
+        if (source, name) not in current_items:
             removed[source].append(name)
-    
     return added, removed
+
 
 def send_tweet(message, in_reply_to_id=None):
     payload = {"text": message}
@@ -95,8 +85,8 @@ def send_tweet(message, in_reply_to_id=None):
     )
     
     response = oauth.post(
-        "https://api.twitter.com/2/tweets",
-        json=payload,
+        "https://api.x.com/2/tweets",
+        json=payload, timeout=(10, 30), allow_redirects=False,
     )
     
     if response.status_code != 201:
@@ -272,86 +262,94 @@ def send_tweet_thread(message, in_reply_to_id):
 
     return sent_tweet_ids
 
-def check_for_updates():
+PENDING = "ofactivity:pending"
+
+
+def check_for_updates(store=None):
     print(f"Checking for updates at {datetime.now()}")
-    
-    current_list = get_current_list()
-    previous_list = load_previous_state()
-    
-    if previous_list is None:
-        save_current_state(current_list)
-        print("Initial state saved. No comparison made.")
-        return
-    
-    added, removed = compare_lists(previous_list, current_list)
-    
-    # Count total added entities
-    total_added = sum(len(names) for names in added.values())
-    
-    if added or removed:
-        messages = format_changes(added, "added")
-        messages.extend(format_changes(removed, "removed"))
-        
-        full_message = " | ".join(messages)
-        message_chunks = split_message(full_message)
-        
-        # Collect all tweet IDs for follow-ups (keyed by entity name)
-        main_tweet_ids = {}
-        
-        try:
-            # Post to Twitter - main thread
-            previous_tweet_id = None
-            for i, chunk in enumerate(message_chunks):
-                if i == 0:
-                    tweet_id = send_tweet(chunk)
-                    # Store the first tweet ID for each added entity for follow-ups
-                    for source, names in added.items():
-                        for name in names:
-                            main_tweet_ids[name] = tweet_id
-                else:
-                    tweet_id = send_tweet(chunk, in_reply_to_id=previous_tweet_id)
-                previous_tweet_id = tweet_id
-            
-            # Generate and send follow-up tweets for ADDED entities with safeguards
-            follow_up_count = 0
-            skipped_count = 0
-            
-            for source, names in added.items():
-                for name in names:
-                    # Check if we've hit the max follow-ups limit
-                    if follow_up_count >= MAX_FOLLOW_UPS_PER_RUN:
-                        skipped_count += 1
-                        continue
-                    
-                    # Get context from OpenAI for important additions
-                    context = get_sanctions_context_with_openai(name, source)
-                    
-                    if context:
-                        # Send follow-up context as a reply thread when it exceeds one tweet
-                        try:
-                            followup_ids = send_tweet_thread(context, main_tweet_ids.get(name, previous_tweet_id))
-                            print(f"Sent {len(followup_ids)} follow-up tweet(s) for {name}")
-                            follow_up_count += 1
-                            
-                            # Rate limit protection - sleep between tweets
-                            if follow_up_count < MAX_FOLLOW_UPS_PER_RUN:
-                                time.sleep(RATE_LIMIT_DELAY)
-                                
-                        except Exception as e:
-                            print(f"Error sending follow-up tweet for {name}: {e}")
-                    else:
-                        print(f"No follow-up tweet sent for {name} (no verified information found)")
-            
-            # Report if any were skipped due to limit
-            if skipped_count > 0:
-                print(f"Skipped {skipped_count} entities due to MAX_FOLLOW_UPS_PER_RUN limit ({MAX_FOLLOW_UPS_PER_RUN})")
-            
-        except Exception as e:
-            print(f"Error posting messages: {str(e)}")
-        
-        save_current_state(current_list)
+    pending = store.get(PENDING) if store is not None else None
+    if pending:
+        batch = json.loads(pending)
     else:
-        print("No changes detected.")
+        current = get_current_list()
+        previous = load_previous_state()
+        if previous is None:
+            save_current_state(current)
+            print("Initial state saved without posting")
+            return
+        if len(current) < 0.9 * len(previous):
+            raise ValueError("CSL shrank by over 10%, refusing possible false removals")
+        added, removed = compare_lists(previous, current)
+        if not added and not removed:
+            print("No changes detected")
+            return
+
+        messages = format_changes(added, "added") + format_changes(removed, "removed")
+        chunks = split_message(" | ".join(messages))
+        if len(chunks) > 5:
+            additions = sum(map(len, added.values()))
+            removals = sum(map(len, removed.values()))
+            chunks = [
+                f"US Consolidated Screening List changes since the last snapshot: "
+                f"{additions} additions, {removals} removals across "
+                f"{len(set(added) | set(removed))} lists. "
+                "https://www.trade.gov/consolidated-screening-list"
+            ]
+            added = {}
+        batch = dict(current=current, chunks=chunks, added=added, ids=[])
+        if store is not None:
+            store.set(PENDING, json.dumps(batch))
+
+    ids = batch["ids"]
+    for chunk in batch["chunks"][len(ids):]:
+        tweet_id = send_tweet(chunk, in_reply_to_id=ids[-1]) if ids else send_tweet(chunk)
+        ids.append(tweet_id)
+        if store is not None:
+            store.set(PENDING, json.dumps(batch))
+
+    # A failed primary post must never advance the baseline. Optional context
+    # runs after the checkpoint so it cannot cause a replay of the main alert.
+    save_current_state(batch["current"])
+    if store is not None:
+        store.delete(PENDING)
+
+    attempts = 0
+    for source, names in batch["added"].items():
+        for name in names:
+            if attempts >= MAX_FOLLOW_UPS_PER_RUN:
+                return
+            attempts += 1
+            context = get_sanctions_context_with_openai(name, source)
+            if context:
+                try:
+                    send_tweet_thread(context, ids[0])
+                    time.sleep(RATE_LIMIT_DELAY)
+                except Exception:
+                    logging.exception("Optional context post failed")
+
+
+def run_once():
+    lock = redis_client.lock("ofactivity:lock", timeout=900, blocking=False)
+    if not lock.acquire():
+        print("Another check is active")
+        return
+    try:
+        check_for_updates(redis_client)
+    finally:
+        lock.release()
+
 
 if __name__ == "__main__":
-    check_for_updates()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--worker", action="store_true")
+    if parser.parse_args().worker:
+        while True:
+            try:
+                run_once()
+            except Exception:
+                logging.exception("Check failed, retrying in 10 minutes")
+                time.sleep(600)
+            else:
+                time.sleep(3600)
+    else:
+        run_once()
