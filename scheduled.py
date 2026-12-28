@@ -51,11 +51,18 @@ class GitStore:
 def monitor(store):
     missing = [key for key in ("CONSUMER_KEY", "CONSUMER_SECRET", "ACCESS_TOKEN",
                                "ACCESS_TOKEN_SECRET") if not os.getenv(key)]
+    if not app.OPENAI_API_KEY:
+        print("::warning::Context replies disabled until OPENAI_API_KEY is set")
     if missing:
         print("::warning::Publishing paused. Missing repository secrets: " + ", ".join(missing))
         current = app.get_current_list()
         print(f"Checked {len(current)} records")
-        if not store.get("previous_state") and not store.get(app.PENDING):
+        previous = store.get("previous_state")
+        if previous:
+            added, removed = app.compare_lists(json.loads(previous), current)
+            print(f"Since baseline: {sum(map(len, added.values()))} additions, "
+                  f"{sum(map(len, removed.values()))} removals")
+        elif not store.get(app.PENDING):
             store.set("previous_state", json.dumps(current))
         return
 
@@ -65,8 +72,6 @@ def monitor(store):
     if response.json()["data"]["username"].lower() != "ofac_tracker":
         raise RuntimeError("X tokens belong to another account")
     print("Verified @OFAC_Tracker")
-    if not app.OPENAI_API_KEY:
-        print("::warning::Context replies disabled until OPENAI_API_KEY is set")
     app.redis_client = store
     app.check_for_updates(store)
 

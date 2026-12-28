@@ -5,6 +5,7 @@ import scheduled
 
 
 class ScheduledTests(unittest.TestCase):
+    @patch("builtins.print", new=Mock())
     @patch.dict("os.environ", {}, clear=True)
     @patch("app.get_current_list", return_value=[{"name":"Test","source":"Demo"}])
     @patch("app.x_session")
@@ -13,7 +14,7 @@ class ScheduledTests(unittest.TestCase):
         store.get.return_value = None
         scheduled.monitor(store)
         store.set.assert_called_once()
-        store.get.return_value = "existing"
+        store.get.return_value = store.set.call_args.args[1]
         scheduled.monitor(store)
         store.set.assert_called_once()
         session.assert_not_called()
